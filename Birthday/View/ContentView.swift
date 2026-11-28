@@ -170,10 +170,11 @@ struct MainTabView: View {
             return
         }
 
+        // Still loading — keep the pending ID and try again when contacts arrive.
         guard !contactsVM.isLoadingBirthdays else { return }
 
-        todayPath = NavigationPath()
-        todayPath.append(contactID)
+        // Load finished without this contact (deleted / wrong id). Drop the pending link
+        // instead of pushing a dead "Contact not found" destination.
         pendingPersonContactID = nil
     }
 }
@@ -619,10 +620,16 @@ struct EditView: View {
                 }
             }
         }
-        .alert("Error", isPresented: .constant(messageVM.lastError != nil)) {
-            Button("OK") { messageVM.lastError = nil }
+        .alert(
+            "Error",
+            isPresented: Binding(
+                get: { messageVM.lastError != nil },
+                set: { if !$0 { messageVM.lastError = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { messageVM.lastError = nil }
         } message: {
-            if let error = messageVM.lastError { Text(error) }
+            Text(messageVM.lastError ?? "")
         }
     }
 
@@ -948,7 +955,7 @@ private struct ContactEditorErrorView: View {
 // MARK: - Browse + Calendar
 
 struct BrowseBirthdaysView: View {
-    @State private var selectedMonth = "January"
+    @State private var selectedMonth = Self.currentMonthName
     @State private var selectedTab: ViewMode = .calendar
     @State private var selectedDate = Date()
     @State private var viewingContactID: ContactSheetTarget?
@@ -960,6 +967,12 @@ struct BrowseBirthdaysView: View {
         "January","February","March","April","May","June",
         "July","August","September","October","November","December"
     ]
+
+    private static var currentMonthName: String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMMM"
+        return formatter.string(from: Date())
+    }
 
     var body: some View {
         ZStack {
@@ -1046,6 +1059,10 @@ struct ByMonthView: View {
         contactsVM.contactsPerMonth(monthName: selectedMonth)
     }
 
+    private var selectedMonthIndex: Int {
+        months.firstIndex(of: selectedMonth) ?? 0
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 12) {
@@ -1055,17 +1072,40 @@ struct ByMonthView: View {
                     .padding(.horizontal, 24)
 
                 ContactGlassRow {
-                    Picker("Select Month", selection: $selectedMonth) {
-                        ForEach(months, id: \.self) { Text($0).tag($0) }
+                    HStack(spacing: 8) {
+                        Button {
+                            goToAdjacentMonth(step: -1)
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.body.weight(.semibold))
+                                .frame(width: 36, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(AppTheme.text.opacity(0.75))
+                        .accessibilityLabel("Previous month")
+
+                        Text(selectedMonth)
+                            .font(.headline)
+                            .foregroundStyle(AppTheme.text)
+                            .frame(maxWidth: .infinity)
+
+                        Button {
+                            goToAdjacentMonth(step: 1)
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.body.weight(.semibold))
+                                .frame(width: 36, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(AppTheme.text.opacity(0.75))
+                        .accessibilityLabel("Next month")
                     }
-                    .pickerStyle(.menu)
-                    .tint(AppTheme.text)
                 }
                 .padding(.horizontal, 24)
             }
 
             VStack(alignment: .leading, spacing: 16) {
-                Text("\(selectedMonth) Birthdays (\(monthContacts.count))")
+                Text("\(selectedMonth) Birthdays")
                     .font(.title2)
                     .fontWeight(.bold)
                     .foregroundColor(AppTheme.text)
@@ -1077,7 +1117,26 @@ struct ByMonthView: View {
                     }
                 }
             }
+            // Horizontal swipe changes month; Dec wraps to January and vice versa.
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 40)
+                    .onEnded { value in
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        guard abs(dx) > abs(dy), abs(dx) > 60 else { return }
+                        goToAdjacentMonth(step: dx < 0 ? 1 : -1)
+                    }
+            )
         }
+        .animation(.easeInOut(duration: 0.2), value: selectedMonth)
+    }
+
+    private func goToAdjacentMonth(step: Int) {
+        let count = months.count
+        guard count > 0 else { return }
+        let next = (selectedMonthIndex + step) % count
+        let wrapped = next >= 0 ? next : next + count
+        selectedMonth = months[wrapped]
     }
 
     func monthCard(contact: Contact) -> some View {
@@ -1086,7 +1145,9 @@ struct ByMonthView: View {
         } label: {
             ContactGlassRow {
                 HStack(spacing: 16) {
-                    birthdayDateBadge(for: contact.displayBirthdayDate ?? contact.comparableBirthday!)
+                    if let badgeDate = contact.displayBirthdayDate ?? contact.comparableBirthday {
+                        birthdayDateBadge(for: badgeDate)
+                    }
 
                     ContactPhotoView(name: contact.name, thumbnailData: contact.thumbnailData, size: 44)
 
@@ -1161,12 +1222,6 @@ struct CalendarView: View {
             .padding(.horizontal, 16)
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("Selected: \(selectedDate.formattedDate())")
-                    .foregroundColor(AppTheme.text.opacity(0.7))
-                    .font(.subheadline)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 20)
-
                 LazyVStack(spacing: 12) {
                     ForEach(contactsVM.contactsPerDate(date: selectedDate)) { contact in
                         calendarCard(contact: contact)

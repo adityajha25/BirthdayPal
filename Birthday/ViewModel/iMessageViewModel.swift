@@ -41,6 +41,13 @@ final class ContactViewModel: ObservableObject {
     private var hasLoadedMissing = false
     private var isBirthdayFetchInFlight = false
     private var isMissingFetchInFlight = false
+    /// Completions waiting for the current (or queued force) birthday fetch to finish.
+    private var birthdayFetchCompletions: [() -> Void] = []
+    /// Completions waiting for the current (or queued force) missing-contacts fetch to finish.
+    private var missingFetchCompletions: [() -> Void] = []
+    /// When a force refresh arrives mid-fetch, run one more fetch after the in-flight one.
+    private var pendingForceBirthdayReload = false
+    private var pendingForceMissingReload = false
 
     /// month (1...12) → contacts with birthday in that month
     private var contactsByMonth: [Int: [Contact]] = [:]
@@ -91,15 +98,44 @@ final class ContactViewModel: ObservableObject {
     /// Loads birthday contacts (fast path). Pass `force: true` to refresh from the address book.
     /// `completion` always runs on the main queue, including on the early-return paths.
     func loadContacts(force: Bool = false, completion: (() -> Void)? = nil) {
-        if isBirthdayFetchInFlight {
-            completion?()
-            return
+        if let completion {
+            birthdayFetchCompletions.append(completion)
         }
-        if hasCompletedInitialBirthdayLoad && !force {
-            completion?()
+
+        if isBirthdayFetchInFlight {
+            if force { pendingForceBirthdayReload = true }
             return
         }
 
+        if hasCompletedInitialBirthdayLoad && !force {
+            flushBirthdayFetchCompletions()
+            return
+        }
+
+        startBirthdayFetch()
+    }
+
+    /// Loads contacts missing birthdays (add-missing). Call when that screen appears.
+    /// `completion` always runs on the main queue, including on the early-return paths.
+    func loadMissingBirthdayContactsIfNeeded(force: Bool = false, completion: (() -> Void)? = nil) {
+        if let completion {
+            missingFetchCompletions.append(completion)
+        }
+
+        if isMissingFetchInFlight {
+            if force { pendingForceMissingReload = true }
+            return
+        }
+
+        if hasLoadedMissing && !force {
+            flushMissingFetchCompletions()
+            return
+        }
+
+        startMissingFetch()
+    }
+
+    private func startBirthdayFetch() {
         isBirthdayFetchInFlight = true
         // Keep showing existing cards during refresh; only spin on true first load.
         if contactsWithBirthday.isEmpty {
@@ -108,7 +144,6 @@ final class ContactViewModel: ObservableObject {
         errorMessage = nil
 
         contactsManager.fetchContacts(scope: .withBirthdaysOnly) { [weak self] result in
-            defer { completion?() }
             guard let self else { return }
 
             switch result {
@@ -125,28 +160,24 @@ final class ContactViewModel: ObservableObject {
             self.isBirthdayFetchInFlight = false
             self.isLoadingBirthdays = false
             self.hasCompletedInitialBirthdayLoad = true
+
+            if self.pendingForceBirthdayReload {
+                self.pendingForceBirthdayReload = false
+                self.startBirthdayFetch()
+                return
+            }
+
+            self.flushBirthdayFetchCompletions()
         }
     }
 
-    /// Loads contacts missing birthdays (add-missing). Call when that screen appears.
-    /// `completion` always runs on the main queue, including on the early-return paths.
-    func loadMissingBirthdayContactsIfNeeded(force: Bool = false, completion: (() -> Void)? = nil) {
-        if isMissingFetchInFlight {
-            completion?()
-            return
-        }
-        if hasLoadedMissing && !force {
-            completion?()
-            return
-        }
-
+    private func startMissingFetch() {
         isMissingFetchInFlight = true
         if contactsWithoutBirthday.isEmpty {
             isLoadingMissing = true
         }
 
         contactsManager.fetchContacts(scope: .missingBirthdaysOnly) { [weak self] result in
-            defer { completion?() }
             guard let self else { return }
             self.isMissingFetchInFlight = false
             self.isLoadingMissing = false
@@ -161,7 +192,27 @@ final class ContactViewModel: ObservableObject {
             case .failure(let error):
                 logger.error("Error fetching contacts without birthdays: \(error.localizedDescription, privacy: .public)")
             }
+
+            if self.pendingForceMissingReload {
+                self.pendingForceMissingReload = false
+                self.startMissingFetch()
+                return
+            }
+
+            self.flushMissingFetchCompletions()
         }
+    }
+
+    private func flushBirthdayFetchCompletions() {
+        let pending = birthdayFetchCompletions
+        birthdayFetchCompletions.removeAll()
+        pending.forEach { $0() }
+    }
+
+    private func flushMissingFetchCompletions() {
+        let pending = missingFetchCompletions
+        missingFetchCompletions.removeAll()
+        pending.forEach { $0() }
     }
 
     func contact(withId id: String) -> Contact? {
@@ -264,7 +315,8 @@ final class ContactViewModel: ObservableObject {
     }
 
     private static func mergePreservingIdentity(existing: [Contact], fetched: [Contact]) -> [Contact] {
-        let oldById = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+        // Prefer uniquingKeysWith over uniqueKeysWithValues so a duplicate id never crashes.
+        let oldById = Dictionary(existing.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         return fetched.map { new in
             guard let old = oldById[new.id] else { return new }
             if old.name == new.name,

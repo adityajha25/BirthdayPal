@@ -43,7 +43,10 @@ struct MessageTemplates {
                 return "Happy birthday, \(name)! Hope it's a great one 🎉"
             }
         case .funny:
-            return "HBD \(name)! Another lap around the sun — level \(age ?? 0) unlocked 🥳"
+            if let age {
+                return "HBD \(name)! Another lap around the sun — level \(age) unlocked 🥳"
+            }
+            return "HBD \(name)! Another lap around the sun — go celebrate 🥳"
         case .romantic:
             return "Happy birthday, \(name) ❤️ So grateful for you—hope today is perfect."
         }
