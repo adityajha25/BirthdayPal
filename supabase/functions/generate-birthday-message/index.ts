@@ -8,7 +8,17 @@ const corsHeaders: Record<string, string> = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
-const MODEL = "google/gemma-4-26b-a4b-it:free";
+/**
+ * Primary + up to 3 free fallbacks (4 attempts max).
+ * 1) Gemma 4 26B MoE  2) Gemma 4 31B  3) Liquid LFM 3  4) OpenRouter free router
+ */
+const MODELS: readonly string[] = [
+  "google/gemma-4-26b-a4b-it:free",
+  "google/gemma-4-31b-it:free",
+  "liquid/lfm-3-1.7b:free",
+  "openrouter/free",
+];
+
 const MAX_HINT_LENGTH = 120;
 const MAX_MESSAGE_LENGTH = 280;
 
@@ -61,52 +71,98 @@ Deno.serve(async (req) => {
   });
 
   try {
-    const openRouterRes = await fetch(
-      "https://openrouter.ai/api/v1/chat/completions",
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-          "HTTP-Referer": "https://birthdaypal.app",
-          "X-Title": "BirthdayPal",
-        },
-        body: JSON.stringify({
-          model: MODEL,
-          stream: false,
-          temperature: 0.7,
-          max_tokens: 120,
-          messages: [
-            { role: "system", content: system },
-            { role: "user", content: userPrompt },
-          ],
-        }),
-      },
-    );
-
-    if (!openRouterRes.ok) {
-      const detail = await openRouterRes.text();
-      console.error("OpenRouter error", openRouterRes.status, detail);
+    const result = await generateWithFallbacks(apiKey, system, userPrompt);
+    if (!result) {
       return jsonResponse({ error: "Upstream model request failed" }, 502);
     }
-
-    const payload = await openRouterRes.json();
-    const raw =
-      payload?.choices?.[0]?.message?.content ??
-      payload?.choices?.[0]?.text ??
-      "";
-
-    const cleaned = cleanModelOutput(String(raw));
-    if (!cleaned) {
-      return jsonResponse({ error: "Empty model response" }, 502);
-    }
-
-    return jsonResponse({ message: cleaned }, 200);
+    return jsonResponse({ message: result.message, model: result.model }, 200);
   } catch (err) {
     console.error("generate-birthday-message failed", err);
     return jsonResponse({ error: "Internal error" }, 500);
   }
 });
+
+/** Try primary model, then up to 3 free fallbacks. */
+async function generateWithFallbacks(
+  apiKey: string,
+  system: string,
+  userPrompt: string,
+): Promise<{ message: string; model: string } | null> {
+  // Deduplicate while preserving order (last Gemma entry is intentional only if unique).
+  const models = [...new Set(MODELS)].slice(0, 4);
+  let lastError = "";
+
+  for (const model of models) {
+    try {
+      const outcome = await callOpenRouter(apiKey, model, system, userPrompt);
+      if (outcome.ok && outcome.message) {
+        if (model !== models[0]) {
+          console.log(`Fell back to model ${model}`);
+        }
+        return { message: outcome.message, model };
+      }
+      lastError = outcome.error ?? "empty response";
+      console.error(`OpenRouter model ${model} failed:`, lastError);
+    } catch (err) {
+      lastError = String(err);
+      console.error(`OpenRouter model ${model} threw:`, err);
+    }
+  }
+
+  console.error("All OpenRouter models failed:", lastError);
+  return null;
+}
+
+async function callOpenRouter(
+  apiKey: string,
+  model: string,
+  system: string,
+  userPrompt: string,
+): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
+  const openRouterRes = await fetch(
+    "https://openrouter.ai/api/v1/chat/completions",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://birthdaypal.app",
+        "X-Title": "BirthdayPal",
+      },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        temperature: 0.7,
+        max_tokens: 120,
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: userPrompt },
+        ],
+      }),
+    },
+  );
+
+  if (!openRouterRes.ok) {
+    const detail = await openRouterRes.text();
+    return {
+      ok: false,
+      error: `${openRouterRes.status} ${detail.slice(0, 400)}`,
+    };
+  }
+
+  const payload = await openRouterRes.json();
+  const raw =
+    payload?.choices?.[0]?.message?.content ??
+    payload?.choices?.[0]?.text ??
+    "";
+
+  const cleaned = cleanModelOutput(String(raw));
+  if (!cleaned) {
+    return { ok: false, error: "Empty or unusable model response" };
+  }
+
+  return { ok: true, message: cleaned };
+}
 
 function jsonResponse(body: Record<string, unknown>, status: number) {
   return new Response(JSON.stringify(body), {
